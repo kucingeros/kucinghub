@@ -1,5 +1,5 @@
 --[[ 
-  KucingHub v1.1 — Fish It
+  KucingHub v1.2 — Fish It ("Stealth")
   Script original, ditulis dari nol. BUKAN copy LimeHub.
   Fitur mirip (auto fish, auto sell, teleport, enchant, webhook),
   tapi UI beda total: "Sunset Glass" — sidebar kiri vertikal,
@@ -10,6 +10,12 @@
     -- atau copy-paste isi file ini langsung ke executor
   Berhenti darurat:  getgenv().KUCING_STOP = true
   Risiko: ini melanggar ToS Roblox, bisa ban. Pakai akun cadangan.
+  v1.2 Stealth: tidak lagi memberitahu server mode auto
+  (remote RF/UpdateAutoFishingState DIHAPUS), semua jeda diacak
+  (jitter), ada jeda istirahat acak + simulasi ikan lepas.
+  Ini MENGURANGI risiko kick anti-cheat (BAC-4226), BUKAN jaminan
+  lolos — anti-cheat Fish It ada di server, dan kalau Delta-nya
+  sendiri yang terdeteksi, script apa pun tetap bisa di-kick.
   Tidak ada key system, tidak ada HWID, tidak ada yang dikirim
   ke server mana pun kecuali webhook Discord yang KAMU isi sendiri.
 ]]
@@ -40,6 +46,8 @@ local Config = {
   AutoFish = false,
   FishMode = "Legit", -- Legit / Cepat
   FishDelay = 2.5,
+  Stealth = true, -- acak jeda + istirahat + simulasi lepas (anti-kick)
+  MissChance = 0.08, -- 8% ikan "lepas" di mode Legit (seperti pemain asli)
   AutoSell = false,
   SellDelay = 60,
   AutoEnchant = false,
@@ -87,6 +95,16 @@ end
 local function getHumanoid()
   local c = LocalPlayer.Character
   return c and c:FindFirstChildOfClass("Humanoid")
+end
+
+-- v1.2 Stealth: pengacak waktu. Pola waktu yang terlalu teratur
+-- (mis. tangkap tiap tepat 2,5 detik) mudah dibaca anti-cheat
+-- server sebagai bot. Semua jeda diacak di sekitar nilai dasar.
+local function randRange(a, b) return a + math.random() * (b - a) end
+local function jitter(base, pct)
+  if not Config.Stealth then return base end
+  pct = pct or 0.35
+  return math.max(0.05, base * (1 + (math.random() * 2 - 1) * pct))
 end
 
 -- ============ Remote resolver ============
@@ -156,31 +174,46 @@ local function equipRod()
 end
 
 local function oneFishCycle()
-  if not equipRod() then task.wait(1) return end
-  -- Beritahu server kita masuk mode auto (dipakai Lime juga)
-  invoke("RF/UpdateAutoFishingState", true)
+  if not equipRod() then task.wait(jitter(1, 0.3)) return end
+  -- v1.2: JANGAN panggil RF/UpdateAutoFishingState — remote itu
+  -- memberitahu server bahwa pemain sedang auto-fishing (dipakai
+  -- Lime juga, tapi justru itu yang mudah dibaca anti-cheat).
   invoke("RF/ChargeFishingRod")
-  task.wait(0.6)
+  task.wait(jitter(0.6, 0.4))
   invoke("RF/RequestFishingMinigameStarted")
-  -- Tunggu minigame. Mode Legit: jeda manusiawi. Cepat: agresif.
-  local waitTime = (Config.FishMode == "Cepat") and 0.9 or Config.FishDelay
-  task.wait(waitTime)
+  -- Tunggu minigame. Mode Legit: jeda manusiawi (diacak).
+  -- Cepat: agresif tapi tetap diacak — jeda TETAP berisiko kick.
+  local base = (Config.FishMode == "Cepat") and 0.9 or Config.FishDelay
+  task.wait(jitter(base, 0.35))
+  -- v1.2: simulasi ikan lepas (seperti pemain asli yang gagal).
+  if Config.Stealth and Config.FishMode == "Legit" and math.random() < Config.MissChance then
+    invoke("RF/CancelFishingInputs")
+    task.wait(jitter(0.8, 0.4))
+    return
+  end
   fire("RE/CatchFishCompleted")
-  task.wait(0.4)
+  task.wait(jitter(0.4, 0.5))
   invoke("RF/CancelFishingInputs")
 end
 
+local fishStreak = 0
 local function startAutoFish()
   if fishThread then return end
   fishThread = task.spawn(function()
-    notify("KucingHub", "Auto Fish jalan (" .. Config.FishMode .. ")")
+    notify("KucingHub", "Auto Fish jalan (" .. Config.FishMode .. (Config.Stealth and ", Stealth" or "") .. ")")
     while Config.AutoFish and not getgenv().KUCING_STOP do
       local ok, err = pcall(oneFishCycle)
-      if not ok then task.wait(2) end
-      task.wait(0.5)
+      if not ok then task.wait(jitter(2, 0.3)) end
+      fishStreak += 1
+      -- v1.2: istirahat acak seperti pemain asli (cek tas, lihat-lihat).
+      if Config.Stealth and fishStreak >= math.random(8, 15) then
+        fishStreak = 0
+        task.wait(randRange(6, 18))
+      else
+        task.wait(Config.Stealth and randRange(0.8, 2.2) or 0.5)
+      end
     end
     fishThread = nil
-    invoke("RF/UpdateAutoFishingState", false)
   end)
 end
 
@@ -210,7 +243,7 @@ local function startAutoSell()
   sellThread = task.spawn(function()
     while Config.AutoSell and not getgenv().KUCING_STOP do
       pcall(sellAll)
-      task.wait(Config.SellDelay)
+      task.wait(jitter(Config.SellDelay, 0.2))
     end
     sellThread = nil
   end)
@@ -220,9 +253,9 @@ local function startAutoEnchant()
   task.spawn(function()
     while Config.AutoEnchant and not getgenv().KUCING_STOP do
       fire("RE/ActivateEnchantingAltar")
-      task.wait(1)
+      task.wait(jitter(1, 0.4))
       fire("RE/RollEnchant")
-      task.wait(3)
+      task.wait(jitter(3, 0.3))
     end
   end)
 end
@@ -231,7 +264,7 @@ local function startAutoTotem()
   task.spawn(function()
     while Config.AutoTotem and not getgenv().KUCING_STOP do
       fire("RE/SpawnTotem")
-      task.wait(5)
+      task.wait(jitter(5, 0.3))
     end
   end)
 end
@@ -648,7 +681,7 @@ newInst("TextLabel", {
   BackgroundTransparency = 1, Size = UDim2.new(1, -110, 1, 0),
 }, Header)
 newInst("TextLabel", {
-  Text = "v1.1  •  Sunset Glass  •  no key", Font = Enum.Font.Gotham, TextSize = 11,
+  Text = "v1.2 Stealth  •  Sunset Glass  •  no key", Font = Enum.Font.Gotham, TextSize = 11,
   TextColor3 = Color3.fromRGB(255, 214, 140), TextXAlignment = Enum.TextXAlignment.Right,
   BackgroundTransparency = 1, Size = UDim2.new(0, 200, 1, 0), Position = UDim2.new(1, -260, 0, 0),
 }, Header)
@@ -862,6 +895,7 @@ do
     saveConfig()
   end)
   stepper(c1, "Jeda Legit (detik)", Config.FishDelay, 1, 6, 0.5, function(v) Config.FishDelay = v saveConfig() end)
+  toggle(c1, "Mode Stealth (anti-kick)", Config.Stealth, function(v) Config.Stealth = v saveConfig() end)
   button(c1, "Tangkap Sekali (test remote)", function()
     pcall(oneFishCycle)
     status.Text = "Satu siklus selesai. Total tangkapan: " .. Stats.Caught
@@ -1046,5 +1080,5 @@ UserInputService.InputBegan:Connect(function(input, gpe)
 end)
 
 showPage("Farm")
-notify("KucingHub", "KucingHub v1.1 dimuat. RightShift = sembunyikan UI.")
+notify("KucingHub", "KucingHub v1.2 Stealth dimuat. RightShift = sembunyikan UI.")
 print("[KucingHub] loaded. Remotes terdeteksi, contoh: FishCaught=", tostring(findRemote("RE/FishCaught") ~= nil), " ChargeFishingRod=", tostring(findRemote("RF/ChargeFishingRod") ~= nil))
