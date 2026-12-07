@@ -24,6 +24,19 @@
 #      grep terakhir dibuat non-fatal (|| true) agar tidak menutup step.
 # Tidak ada perubahan lain (image API 30 arm64, emulator aarch64 build
 # 13288691, AVD, boot, install, launch tetap sama).
+#
+# v4 (2026-12-07): perbaikan run #3 — KOREKSI diagnosis: artifact run #3
+# (sdkmanager-image.log + avd-create-*.log, dibaca langsung dari zip)
+# membuktikan image API 30 TERINSTAL 100%, run gagal di step 9 "Create AVD"
+# dengan "Error: emulator package must be installed!" — binary emulator
+# aarch64 dari ci.android.com TIDAK ADA di $ANDROID_HOME/emulator/emulator
+# (emulator-version.txt: "No such file or directory"), tapi step 8 "lolos"
+# karena rantai dl_one tidak pernah mem-fail step kalau semua unduhan gagal.
+# Perubahan v4: (1) step 7: cek package di repo, retry 1x per package,
+# log di-tee, perbaiki bug path v3 (IMG_DIR dobel 'system-images/…');
+# (2) step 8: buktikan binary emulator ada (cari + pindahkan kalau hasil
+# unzip mendarat di tempat lain), wajibkan package.xml, gagal cepat
+# kalau binary tetap hilang — jangan lanjut diam-diam ke step 9.
 
 name: Delta ARM64 test
 
@@ -89,21 +102,46 @@ jobs:
       - name: Accept licenses, install system image (API 30 arm64, fallback API 34)
         run: |
           yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          echo "== packages available =="
+          sdkmanager --list 2>/dev/null | grep -E "system-images;android-(30|34);default;arm64-v8a" | tee "$LOGDIR/image-available.txt" || echo "WARN: image package not listed by sdkmanager --list"
+          install_image() {
+            local pkg="$1" attempt
+            for attempt in 1 2; do
+              echo "== install attempt $attempt: $pkg =="
+              if sdkmanager --verbose "$pkg" 2>&1 | tee -a "$LOGDIR/sdkmanager-image.log"; then
+                return 0
+              fi
+              echo "attempt $attempt for $pkg failed, retrying in 10s..."
+              sleep 10
+            done
+            return 1
+          }
           IMAGE='system-images;android-30;default;arm64-v8a'
-          if ! sdkmanager "$IMAGE" > "$LOGDIR/sdkmanager-image.log" 2>&1; then
-            echo "API 30 image failed, falling back to API 34"
+          : > "$LOGDIR/sdkmanager-image.log"
+          if ! install_image "$IMAGE"; then
+            echo "API 30 image failed after retries, falling back to API 34"
             IMAGE='system-images;android-34;default;arm64-v8a'
-            sdkmanager "$IMAGE" > "$LOGDIR/sdkmanager-image.log" 2>&1
+            if ! install_image "$IMAGE"; then
+              echo "ERROR: sdkmanager failed to install BOTH API 30 and API 34 images — see sdkmanager-image.log above" | tee "$LOGDIR/image-install-failed.txt"
+              exit 1
+            fi
           fi
           echo "DELTA_IMAGE=$IMAGE" >> "$GITHUB_ENV"
           echo "Image used: $IMAGE"
           sdkmanager --list_installed 2>/dev/null | grep -i system-images | tee "$LOGDIR/installed-images.txt" || true
           # v3: buktikan image benar-benar ada di disk (run #2 gagal di Create
           # AVD — kemungkinan avdmanager tidak menemukan package image).
-          # Kalau ls gagal, step ini gagal cepat dengan pesan yang jelas.
-          IMG_DIR="$ANDROID_HOME/system-images/$(echo "$IMAGE" | tr ';' '/')"
+          # v4: path diperbaiki + kalau dir tidak ada, tampilkan isi
+          # system-images/ untuk diagnosa sebelum gagal.
+          IMG_DIR="$ANDROID_HOME/$(echo "$IMAGE" | tr ';' '/')"
           echo "IMG_DIR=$IMG_DIR"
-          ls "$IMG_DIR" | tee "$LOGDIR/image-dir.txt"
+          if [ -d "$IMG_DIR" ]; then
+            ls -la "$IMG_DIR" | tee "$LOGDIR/image-dir.txt"
+          else
+            echo "ERROR: image dir missing: $IMG_DIR" | tee "$LOGDIR/image-dir.txt"
+            find "$ANDROID_HOME/system-images" -maxdepth 3 2>/dev/null | tee -a "$LOGDIR/image-dir.txt" || true
+            exit 1
+          fi
 
       - name: Install aarch64 emulator binary (ci.android.com)
         run: |
@@ -125,9 +163,38 @@ jobs:
               dl_one "https://ci.android.com/builds/submitted/${LATEST}/emulator-linux_aarch64/latest/sdk-repo-linux_aarch64-emulator-${LATEST}.zip"
             fi
           fi
+          # v4b (run #3: step ini "lolos" padahal binary emulator TIDAK ADA —
+          # emulator-version.txt berisi "No such file or directory", lalu
+          # step 9 gagal "emulator package must be installed!". Rantai
+          # dl_one di atas tidak pernah mem-fail step kalau SEMUA unduhan
+          # gagal. Perbaikan: buktikan binary ada, kalau tidak, cari di
+          # mana hasil unzip mendarat, pindahkan ke tempatnya, atau gagal
+          # cepat dengan diagnosa — jangan lanjut diam-diam.)
+          ls -la /tmp/emulator-aarch64.zip 2>&1 | tee "$LOGDIR/emulator-zip.txt" || echo "WARN: no emulator zip downloaded" | tee "$LOGDIR/emulator-zip.txt"
+          unzip -l /tmp/emulator-aarch64.zip 2>/dev/null | head -20 | tee -a "$LOGDIR/emulator-zip.txt" || true
+          echo "== emulator dir tree (maxdepth 3) ==" | tee "$LOGDIR/emulator-tree.txt"
+          find "$ANDROID_HOME/emulator" -maxdepth 3 2>/dev/null | tee -a "$LOGDIR/emulator-tree.txt" || echo "(no $ANDROID_HOME/emulator dir)" | tee -a "$LOGDIR/emulator-tree.txt"
+          if [ ! -x "$ANDROID_HOME/emulator/emulator" ]; then
+            FOUND=$(find "$ANDROID_HOME" -name emulator -type f 2>/dev/null | head -1 || echo "")
+            if [ -n "$FOUND" ] && [ "$FOUND" != "$ANDROID_HOME/emulator/emulator" ]; then
+              echo "emulator binary found elsewhere: $FOUND — moving into place" | tee -a "$LOGDIR/emulator-tree.txt"
+              mkdir -p "$ANDROID_HOME/emulator"
+              EMU_DIR=$(dirname "$FOUND")
+              cp -a "$EMU_DIR"/. "$ANDROID_HOME/emulator"/ 2>/dev/null || cp "$FOUND" "$ANDROID_HOME/emulator/emulator"
+              chmod +x "$ANDROID_HOME/emulator/emulator" 2>/dev/null || true
+            fi
+          fi
+          if [ ! -x "$ANDROID_HOME/emulator/emulator" ]; then
+            echo "FATAL: emulator binary missing after all downloads — see emulator-zip.txt / emulator-tree.txt" | tee "$LOGDIR/emulator-missing.txt"
+            exit 1
+          fi
           curl -fsSL 'https://chromium.googlesource.com/android_tools/+/refs/heads/main/sdk/emulator/package.xml?format=TEXT' 2>/dev/null | base64 -d > "$ANDROID_HOME/emulator/package.xml" 2>/dev/null || echo "package.xml fetch skipped (non-fatal)"
+          if [ ! -f "$ANDROID_HOME/emulator/package.xml" ]; then
+            echo "FATAL: emulator/package.xml missing — avdmanager will refuse ('emulator package must be installed')" | tee "$LOGDIR/emulator-missing.txt"
+            exit 1
+          fi
           "$ANDROID_HOME/emulator/emulator" -version 2>&1 | head -5 | tee "$LOGDIR/emulator-version.txt"
-          file "$ANDROID_HOME/emulator/qemu/linux-aarch64/qemu-system-aarch64" 2>/dev/null || true
+          file "$ANDROID_HOME/emulator/qemu/linux-aarch64/qemu-system-aarch64" 2>/dev/null | tee -a "$LOGDIR/emulator-version.txt" || true
 
       - name: Create AVD
         run: |
