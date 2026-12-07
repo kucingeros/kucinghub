@@ -52,6 +52,16 @@
 # SEKALI (docker start), kalau mati lagi gagal cepat dengan diagnosa
 # lengkap (exit code, OOMKilled, docker logs). Step Launch v6.1
 # dipertahankan apa adanya (belum sempat diuji di run #6).
+#
+# v6.3 (2026-12-07): perbaikan run #7 — am start BERHASIL: Roblox
+# Displayed +507ms dan jalan ~20 detik, lalu native crash SIGSEGV
+# (null deref, fault addr 0x80) di libzstd-jni-1.5.7-6.so, thread
+# AppStartupTaskM; proses mati 04:21:44. Screenshot +45 detik
+# ketinggalan momen (hanya home screen). Perbaikan (hanya step
+# Launch): (1) screenshot AWAL +15 detik setelah launch; (2) kalau
+# proses Roblox mati di cek akhir, launch KEDUA kalinya dalam run
+# yang sama (crash first-run bisa jadi race); (3) ambil tombstone
+# native crash (/data/tombstones/tombstone_00) untuk diagnosa.
 
 name: Delta ARM64 test (Redroid)
 
@@ -236,6 +246,17 @@ jobs:
           # start). Resolve launcher activity dulu, coba monkey (dicatat
           # exit code-nya), kalau Roblox tidak jadi resumed activity,
           # retry dengan 'am start -n' ke activity hasil resolve.
+          # v6.3 (run #7: am start BERHASIL — Roblox Displayed +507ms dan
+          # jalan ~20 detik — lalu native crash SIGSEGV null deref di
+          # libzstd-jni (thread AppStartupTaskM), proses mati 04:21:44.
+          # Screenshot +45 detik ketinggalan momennya. Perbaikan: (1)
+          # screenshot AWAL +15 detik setelah launch; (2) kalau di cek
+          # akhir proses Roblox sudah mati, coba launch KEDUA kalinya
+          # (crash bisa jadi race first-run); (3) ambil tombstone
+          # native crash untuk diagnosa.
+          launch_roblox() {
+            adb -s "$ADB_DEVICE" shell am start -n "$LAUNCHER"
+          }
           sleep 5
           echo "== resolve launcher activity =="
           LAUNCHER=$(adb -s "$ADB_DEVICE" shell cmd package resolve-activity --brief -c android.intent.category.LAUNCHER com.roblox.client 2>/dev/null | tail -1 | tr -d '\r')
@@ -248,17 +269,40 @@ jobs:
           if ! grep -qi "com.roblox.client" "$LOGDIR/resumed-after-monkey.txt"; then
             echo "monkey did not bring Roblox forward — trying am start" | tee "$LOGDIR/am-start.log"
             if [ -n "$LAUNCHER" ] && [ "$LAUNCHER" != "No activity found." ]; then
-              adb -s "$ADB_DEVICE" shell am start -n "$LAUNCHER" >> "$LOGDIR/am-start.log" 2>&1; echo "am start -n exit=$?" | tee -a "$LOGDIR/am-start.log"
+              launch_roblox >> "$LOGDIR/am-start.log" 2>&1; echo "am start -n exit=$?" | tee -a "$LOGDIR/am-start.log"
             else
               adb -s "$ADB_DEVICE" shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER com.roblox.client >> "$LOGDIR/am-start.log" 2>&1; echo "am start intent exit=$?" | tee -a "$LOGDIR/am-start.log"
             fi
             sleep 10
             adb -s "$ADB_DEVICE" shell dumpsys activity activities 2>/dev/null | grep -i -A2 "mResumedActivity" | head -5 | tee "$LOGDIR/resumed-after-amstart.txt" || true
           fi
-          sleep 45
+          # v6.3: screenshot AWAL (+15 detik) — di run #7 aplikasi mati
+          # di detik ~+26, jadi screenshot +45 detik hanya dapat home.
+          sleep 15
+          adb -s "$ADB_DEVICE" exec-out screencap -p > "$LOGDIR/screenshot-early.png" 2>/dev/null || echo "early screencap failed"
+          adb -s "$ADB_DEVICE" shell ps -A 2>/dev/null | grep -i roblox | tee "$LOGDIR/roblox-ps-early.txt" || true
+          adb -s "$ADB_DEVICE" shell dumpsys activity activities 2>/dev/null | grep -i -A2 "mResumedActivity" | head -5 | tee "$LOGDIR/resumed-15s.txt" || true
+          sleep 30
           adb -s "$ADB_DEVICE" shell dumpsys activity activities 2>/dev/null | grep -i -A3 "ResumedActivity\|mFocusedApp" | head -20 | tee "$LOGDIR/focused-app.txt" || true
           adb -s "$ADB_DEVICE" exec-out screencap -p > "$LOGDIR/screenshot.png" 2>/dev/null || echo "screencap failed"
-          adb -s "$ADB_DEVICE" shell ps -A 2>/dev/null | grep -i roblox | tee "$LOGDIR/roblox-ps.txt" || echo "no roblox process" | tee "$LOGDIR/roblox-ps.txt"
+          adb -s "$ADB_DEVICE" shell ps -A 2>/dev/null | grep -i roblox | tee "$LOGDIR/roblox-ps.txt" || true
+          # v6.3: kalau proses Roblox sudah mati di cek akhir, coba
+          # launch kedua (crash first-run bisa jadi race) + screenshot.
+          if ! grep -qi "roblox" "$LOGDIR/roblox-ps.txt" 2>/dev/null; then
+            echo "Roblox process gone at final check — attempting second launch" | tee "$LOGDIR/relaunch.log"
+            if [ -n "$LAUNCHER" ] && [ "$LAUNCHER" != "No activity found." ]; then
+              launch_roblox >> "$LOGDIR/relaunch.log" 2>&1; echo "relaunch am start exit=$?" | tee -a "$LOGDIR/relaunch.log"
+            fi
+            sleep 20
+            adb -s "$ADB_DEVICE" shell dumpsys activity activities 2>/dev/null | grep -i -A2 "mResumedActivity" | head -5 | tee "$LOGDIR/resumed-relaunch.txt" || true
+            adb -s "$ADB_DEVICE" shell ps -A 2>/dev/null | grep -i roblox | tee "$LOGDIR/roblox-ps-relaunch.txt" || true
+            adb -s "$ADB_DEVICE" exec-out screencap -p > "$LOGDIR/screenshot-relaunch.png" 2>/dev/null || echo "relaunch screencap failed"
+            sleep 25
+            adb -s "$ADB_DEVICE" shell dumpsys activity activities 2>/dev/null | grep -i -A3 "ResumedActivity\|mFocusedApp" | head -20 | tee "$LOGDIR/focused-app-relaunch.txt" || true
+            adb -s "$ADB_DEVICE" shell ps -A 2>/dev/null | grep -i roblox | tee -a "$LOGDIR/roblox-ps-relaunch.txt" || true
+          fi
+          # v6.3: ambil tombstone native crash kalau ada (best-effort).
+          adb -s "$ADB_DEVICE" shell cat /data/tombstones/tombstone_00 > "$LOGDIR/tombstone-00.txt" 2>/dev/null || echo "tombstone not readable (no root or no crash)" | tee "$LOGDIR/tombstone-00.txt"
           adb -s "$ADB_DEVICE" logcat -d -t 5000 > "$LOGDIR/logcat.txt" 2>&1 || adb -s "$ADB_DEVICE" logcat -d > "$LOGDIR/logcat.txt" 2>&1 || true
           ls -la "$LOGDIR/"
 
