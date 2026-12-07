@@ -71,6 +71,15 @@
 # lewat adb (appops set --uid MANAGE_EXTERNAL_STORAGE allow + pm
 # grant READ/WRITE_EXTERNAL_STORAGE), verifikasi dengan appops get,
 # lalu tekan Back agar kembali ke Roblox.
+#
+# v6.5 (2026-12-07): perbaikan run #9 — HOLLOW seperti run #6:
+# container mati 2x (exit 129 = SIGHUP, OOMKilled=false, BUKAN OOM),
+# fail-fast v6.2 bekerja, BOOTED=0, v6.4 belum teruji. Boot Redroid
+# di runner ini flaky: 2 dari 5 run gagal boot. Perbaikan (hanya
+# step Boot): restart sampai 3x (bukan 1x); restart ke-2 = FRESH
+# (docker rm + bersihkan /data + docker run baru) karena restart
+# biasa bisa mewarisi state /data yang rusak dari boot pertama yang
+# mati; loop 10 detik/iterasi (60 iterasi, tetap ~10 menit).
 
 name: Delta ARM64 test (Redroid)
 
@@ -173,22 +182,49 @@ jobs:
           # menghapus buktinya). Retry adb connect tiap iterasi, pantau
           # status container, restart SEKALI kalau mati, gagal cepat
           # dengan diagnosa kalau mati lagi.
+          # v6.5 (run #9: container mati 2x, exit 129 = SIGHUP,
+          # OOMKilled=false, BUKAN OOM — boot Redroid di runner ini
+          # flaky: 2 dari 5 run gagal boot. Restart sampai 3x; restart
+          # ke-2 = FRESH (rm container + bersihkan /data + docker run
+          # baru) karena restart biasa bisa mewarisi state /data yang
+          # rusak dari boot pertama yang mati).
+          start_redroid_fresh() {
+            docker rm -f delta-redroid 2>/dev/null || true
+            rm -rf "${{ github.workspace }}/redroid-data"/* 2>/dev/null || true
+            docker run -d --name delta-redroid --privileged \
+              -v "${{ github.workspace }}/redroid-data:/data" \
+              -p 5555:5555 \
+              "$REDROID_IMAGE" \
+              androidboot.redroid_width=720 \
+              androidboot.redroid_height=1280 \
+              androidboot.redroid_dpi=320 \
+              androidboot.redroid_fps=30 \
+              androidboot.redroid_gpu_mode=guest
+          }
           adb connect "$ADB_DEVICE" 2>&1 | tee "$LOGDIR/adb-connect.txt" || true
           BOOTED=0
           CONTAINER_DIED=0
-          RESTARTED=0
-          for i in $(seq 1 40); do
-            sleep 15
+          RESTARTS=0
+          for i in $(seq 1 60); do
+            sleep 10
             if [ "$(docker inspect -f '{{.State.Running}}' delta-redroid 2>/dev/null)" != "true" ]; then
-              if [ "$RESTARTED" = "0" ]; then
-                echo "container died (check $i) — attempting one restart" | tee "$LOGDIR/container-restart.txt"
-                docker inspect -f 'Status={{.State.Status}} ExitCode={{.State.ExitCode}} OOMKilled={{.State.OOMKilled}} Error={{.State.Error}} FinishedAt={{.State.FinishedAt}}' delta-redroid 2>&1 | tee -a "$LOGDIR/container-restart.txt" || true
-                docker logs delta-redroid 2>&1 | tail -100 | tee -a "$LOGDIR/container-restart.txt" || true
-                docker start delta-redroid 2>&1 | tee -a "$LOGDIR/container-restart.txt" || true
-                RESTARTED=1
+              if [ "$RESTARTS" -lt 3 ]; then
+                RESTARTS=$((RESTARTS + 1))
+                if [ "$RESTARTS" = "2" ]; then
+                  echo "container died (check $i) — restart #$RESTARTS: FRESH run (wipe /data)" | tee "$LOGDIR/container-restart-fresh.txt"
+                  docker inspect -f 'Status={{.State.Status}} ExitCode={{.State.ExitCode}} OOMKilled={{.State.OOMKilled}} Error={{.State.Error}} FinishedAt={{.State.FinishedAt}}' delta-redroid 2>&1 | tee -a "$LOGDIR/container-restart-fresh.txt" || true
+                  docker logs delta-redroid 2>&1 | tail -100 | tee -a "$LOGDIR/container-restart-fresh.txt" || true
+                  start_redroid_fresh 2>&1 | tee -a "$LOGDIR/container-restart-fresh.txt" || true
+                else
+                  echo "container died (check $i) — restart #$RESTARTS (docker start)" | tee -a "$LOGDIR/container-restart.txt"
+                  docker inspect -f 'Status={{.State.Status}} ExitCode={{.State.ExitCode}} OOMKilled={{.State.OOMKilled}} Error={{.State.Error}} FinishedAt={{.State.FinishedAt}}' delta-redroid 2>&1 | tee -a "$LOGDIR/container-restart.txt" || true
+                  docker logs delta-redroid 2>&1 | tail -100 | tee -a "$LOGDIR/container-restart.txt" || true
+                  docker start delta-redroid 2>&1 | tee -a "$LOGDIR/container-restart.txt" || true
+                fi
+                sleep 10
                 continue
               fi
-              echo "container died again after restart — failing fast" | tee "$LOGDIR/container-died.txt"
+              echo "container died again after $RESTARTS restarts — failing fast" | tee "$LOGDIR/container-died.txt"
               docker inspect -f 'Status={{.State.Status}} ExitCode={{.State.ExitCode}} OOMKilled={{.State.OOMKilled}} Error={{.State.Error}} FinishedAt={{.State.FinishedAt}}' delta-redroid 2>&1 | tee -a "$LOGDIR/container-died.txt" || true
               docker logs delta-redroid 2>&1 | tail -200 | tee "$LOGDIR/redroid-logs-bootfail.txt" || true
               CONTAINER_DIED=1
@@ -200,9 +236,9 @@ jobs:
           echo "BOOTED=$BOOTED" | tee "$LOGDIR/boot-status.txt"
           adb devices -l | tee "$LOGDIR/adb-devices.txt" || true
           if [ "$BOOTED" = "1" ]; then
-            echo "Redroid booted after ~$((i * 15)) seconds"
+            echo "Redroid booted after ~$((i * 10)) seconds (restarts: $RESTARTS)"
           else
-            echo "Redroid did NOT boot within 10 minutes (container died: $CONTAINER_DIED) — see docker logs"
+            echo "Redroid did NOT boot within 10 minutes (container died: $CONTAINER_DIED, restarts: $RESTARTS) — see docker logs"
             docker logs delta-redroid 2>&1 | tail -200 | tee -a "$LOGDIR/redroid-logs-bootfail.txt" || true
             docker ps -a 2>&1 | tee -a "$LOGDIR/redroid-logs-bootfail.txt" || true
           fi
