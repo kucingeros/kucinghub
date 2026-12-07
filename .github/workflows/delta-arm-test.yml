@@ -10,6 +10,20 @@
 # gagal exit 127 karena 'sdkmanager' dipanggil di step yang sama dengan
 # penambahan $GITHUB_PATH (yang baru berlaku di step BERIKUTNYA).
 # Perbaikan: export PATH di dalam step itu sebelum memanggil sdkmanager.
+#
+# v3 (2026-12-07): perbaikan run #2 — run gagal di step 9 "Create AVD",
+# exit code 1 (job 146342016218, anchor log #step:9:36). Raw log tidak bisa
+# diambil (logs API 403 rate-limit IP egress bersama; halaman job gagal
+# di-fetch), jadi akar masalah pastinya belum terbukti. Perubahan v3:
+#  (a) step 7: verifikasi image benar-benar ada di disk (ls IMG_DIR) — gagal
+#      cepat dengan pesan jelas kalau image tidak terinstal;
+#  (b) step 9: diagnosa dulu (list target/device, ls image dir, df),
+#      avdmanager --verbose, coba TANPA --device dulu (tidak tergantung
+#      definisi device yang mungkin tidak ada di emulator build ci.android.com),
+#      baru pixel / pixel_7; tiap percobaan punya file log sendiri;
+#      grep terakhir dibuat non-fatal (|| true) agar tidak menutup step.
+# Tidak ada perubahan lain (image API 30 arm64, emulator aarch64 build
+# 13288691, AVD, boot, install, launch tetap sama).
 
 name: Delta ARM64 test
 
@@ -84,6 +98,12 @@ jobs:
           echo "DELTA_IMAGE=$IMAGE" >> "$GITHUB_ENV"
           echo "Image used: $IMAGE"
           sdkmanager --list_installed 2>/dev/null | grep -i system-images | tee "$LOGDIR/installed-images.txt" || true
+          # v3: buktikan image benar-benar ada di disk (run #2 gagal di Create
+          # AVD — kemungkinan avdmanager tidak menemukan package image).
+          # Kalau ls gagal, step ini gagal cepat dengan pesan yang jelas.
+          IMG_DIR="$ANDROID_HOME/system-images/$(echo "$IMAGE" | tr ';' '/')"
+          echo "IMG_DIR=$IMG_DIR"
+          ls "$IMG_DIR" | tee "$LOGDIR/image-dir.txt"
 
       - name: Install aarch64 emulator binary (ci.android.com)
         run: |
@@ -111,21 +131,50 @@ jobs:
 
       - name: Create AVD
         run: |
+          # v3 (run #2 gagal di step ini, exit 1): diagnosa dulu sebelum create,
+          # pakai --verbose, coba TANPA --device dulu (tidak tergantung definisi
+          # device yang mungkin tidak ada di emulator build ci.android.com),
+          # baru pixel / pixel_7. Tiap percobaan punya file log sendiri.
+          # Grep terakhir dibuat non-fatal (|| true).
           set +e
-          echo no | avdmanager create avd -n deltaarm -k "$DELTA_IMAGE" --device "pixel_7" --force > "$LOGDIR/avd-create.log" 2>&1
-          if [ $? -ne 0 ]; then
-            echo no | avdmanager create avd -n deltaarm -k "$DELTA_IMAGE" --device "pixel" --force > "$LOGDIR/avd-create.log" 2>&1
+          echo "== DELTA_IMAGE=[$DELTA_IMAGE] ANDROID_HOME=[$ANDROID_HOME] =="
+          df -h . "$HOME" 2>&1 | tee "$LOGDIR/disk.txt" || true
+          echo "== installed system images =="
+          sdkmanager --list_installed 2>/dev/null | grep -i system-images | tee "$LOGDIR/installed-images-again.txt" || true
+          echo "== avdmanager list target =="
+          avdmanager list target 2>&1 | tee "$LOGDIR/avd-list-target.txt" || true
+          echo "== avdmanager list device =="
+          avdmanager list device 2>&1 | tee "$LOGDIR/avd-list-device.txt" || true
+          echo "== image dir on disk =="
+          ls -la "$ANDROID_HOME/system-images/" 2>&1 | tee "$LOGDIR/image-ls.txt" || true
+          echo "== creating AVD (verbose) =="
+          echo no | avdmanager --verbose create avd -n deltaarm -k "$DELTA_IMAGE" --force > "$LOGDIR/avd-create-nodevice.log" 2>&1
+          AVD_RC=$?
+          echo "attempt no-device rc=$AVD_RC"
+          if [ $AVD_RC -ne 0 ]; then
+            echo no | avdmanager --verbose create avd -n deltaarm -k "$DELTA_IMAGE" --device "pixel" --force > "$LOGDIR/avd-create-pixel.log" 2>&1
+            AVD_RC=$?
+            echo "attempt pixel rc=$AVD_RC"
           fi
-          if [ $? -ne 0 ]; then
-            echo no | avdmanager create avd -n deltaarm -k "$DELTA_IMAGE" --force > "$LOGDIR/avd-create.log" 2>&1
+          if [ $AVD_RC -ne 0 ]; then
+            echo no | avdmanager --verbose create avd -n deltaarm -k "$DELTA_IMAGE" --device "pixel_7" --force > "$LOGDIR/avd-create-pixel7.log" 2>&1
+            AVD_RC=$?
+            echo "attempt pixel_7 rc=$AVD_RC"
           fi
           set -e
-          cat "$LOGDIR/avd-create.log"
+          echo "== avd-create logs =="
+          cat "$LOGDIR"/avd-create-*.log || true
+          echo "== avd list =="
+          avdmanager list avd 2>&1 | tee "$LOGDIR/avd-list.txt" || true
+          ls -la "$HOME/.android/avd/" 2>&1 | tee "$LOGDIR/avd-dir.txt" || true
           AVD_INI="$HOME/.android/avd/deltaarm.avd/config.ini"
-          [ -f "$AVD_INI" ] || { echo "AVD creation failed, no config.ini"; exit 1; }
+          if [ ! -f "$AVD_INI" ]; then
+            echo "AVD creation failed (rc=$AVD_RC), no config.ini — see avd-create logs above" | tee "$LOGDIR/avd-failed.txt"
+            exit 1
+          fi
           if grep -q "^hw.ramSize=" "$AVD_INI"; then sed -i 's/^hw.ramSize=.*/hw.ramSize=4096/' "$AVD_INI"; else echo "hw.ramSize=4096" >> "$AVD_INI"; fi
           if grep -q "^disk.dataPartition.size=" "$AVD_INI"; then sed -i 's/^disk.dataPartition.size=.*/disk.dataPartition.size=6G/' "$AVD_INI"; else echo "disk.dataPartition.size=6G" >> "$AVD_INI"; fi
-          grep -E "hw.ramSize|disk.dataPartition|abi.type|image.sysdir" "$AVD_INI" | tee "$LOGDIR/avd-config.txt"
+          grep -E "hw.ramSize|disk.dataPartition|abi.type|image.sysdir" "$AVD_INI" | tee "$LOGDIR/avd-config.txt" || true
 
       - name: Boot emulator (headless, TCG, max ~25 menit)
         run: |
