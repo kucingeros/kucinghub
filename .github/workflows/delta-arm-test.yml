@@ -62,6 +62,15 @@
 # proses Roblox mati di cek akhir, launch KEDUA kalinya dalam run
 # yang sama (crash first-run bisa jadi race); (3) ambil tombstone
 # native crash (/data/tombstones/tombstone_00) untuk diagnosa.
+#
+# v6.4 (2026-12-07): perbaikan run #8 — Roblox HIDUP (PID sama di
+# cek +15 dan +45 detik, ActivityNativeMain jalan, crash run #7
+# TIDAK terulang) tapi mentok di layar Settings "All files access"
+# yang dibuka Roblox sendiri (izin MANAGE_EXTERNAL_STORAGE, toggle
+# OFF). Perbaikan (hanya step Launch): setelah am start, beri izin
+# lewat adb (appops set --uid MANAGE_EXTERNAL_STORAGE allow + pm
+# grant READ/WRITE_EXTERNAL_STORAGE), verifikasi dengan appops get,
+# lalu tekan Back agar kembali ke Roblox.
 
 name: Delta ARM64 test (Redroid)
 
@@ -276,6 +285,17 @@ jobs:
             sleep 10
             adb -s "$ADB_DEVICE" shell dumpsys activity activities 2>/dev/null | grep -i -A2 "mResumedActivity" | head -5 | tee "$LOGDIR/resumed-after-amstart.txt" || true
           fi
+          # v6.4: Roblox (Delta) minta izin "All files access" — tanpa
+          # ini aplikasi mentok di layar Settings. Beri izin lewat adb,
+          # lalu kembali ke Roblox dengan Back.
+          echo "== grant storage permission =="
+          adb -s "$ADB_DEVICE" shell appops set --uid com.roblox.client MANAGE_EXTERNAL_STORAGE allow 2>&1 | tee "$LOGDIR/grant-storage.log" || true
+          adb -s "$ADB_DEVICE" shell pm grant com.roblox.client android.permission.READ_EXTERNAL_STORAGE 2>&1 | tee -a "$LOGDIR/grant-storage.log" || true
+          adb -s "$ADB_DEVICE" shell pm grant com.roblox.client android.permission.WRITE_EXTERNAL_STORAGE 2>&1 | tee -a "$LOGDIR/grant-storage.log" || true
+          adb -s "$ADB_DEVICE" shell appops get --uid com.roblox.client MANAGE_EXTERNAL_STORAGE 2>&1 | tee -a "$LOGDIR/grant-storage.log" || true
+          adb -s "$ADB_DEVICE" shell input keyevent 4 2>&1 | tee -a "$LOGDIR/grant-storage.log" || true
+          sleep 5
+          adb -s "$ADB_DEVICE" shell dumpsys activity activities 2>/dev/null | grep -i -A2 "mResumedActivity" | head -5 | tee "$LOGDIR/resumed-after-grant.txt" || true
           # v6.3: screenshot AWAL (+15 detik) — di run #7 aplikasi mati
           # di detik ~+26, jadi screenshot +45 detik hanya dapat home.
           sleep 15
