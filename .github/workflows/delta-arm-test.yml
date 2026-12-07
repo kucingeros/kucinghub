@@ -31,6 +31,15 @@
 # sumber primer, jadi v6 mencoba dulu TANPA GMS; kalau logcat membuktikan
 # crash karena GMS, fallback v6.1 = build image GApps dengan
 # ayasa520/redroid-script (OpenGapps, hanya terkonfirmasi untuk 11.0.0).
+#
+# v6.1 (2026-12-07): perbaikan run #5 — install TERBUKTI BERHASIL
+# (install.log "Success", exit 0, pm list package:com.roblox.client),
+# tapi launch GAGAL: monkey mati dalam ~11 ms (exit -5) tanpa pernah
+# me-start proses Roblox; screenshot +45 detik masih home screen.
+# Perubahan (hanya step Launch): resolve launcher activity secara
+# eksplisit, coba monkey dulu (output + exit code dicatat), kalau
+# Roblox tidak jadi resumed activity → retry dengan 'am start -n',
+# lalu verifikasi resumed activity + proses Roblox via ps.
 
 name: Delta ARM64 test (Redroid)
 
@@ -184,11 +193,34 @@ jobs:
         if: env.BOOT_STATUS == '1' && env.INSTALL_STATUS == 'SUCCESS'
         run: |
           set +e
-          adb -s "$ADB_DEVICE" shell monkey -p com.roblox.client -c android.intent.category.LAUNCHER 1 > "$LOGDIR/monkey.log" 2>&1 || true
+          # v6.1 (run #5: monkey mati ~11 ms, exit -5, Roblox tidak pernah
+          # start). Resolve launcher activity dulu, coba monkey (dicatat
+          # exit code-nya), kalau Roblox tidak jadi resumed activity,
+          # retry dengan 'am start -n' ke activity hasil resolve.
+          sleep 5
+          echo "== resolve launcher activity =="
+          LAUNCHER=$(adb -s "$ADB_DEVICE" shell cmd package resolve-activity --brief -c android.intent.category.LAUNCHER com.roblox.client 2>/dev/null | tail -1 | tr -d '\r')
+          echo "resolved launcher: [$LAUNCHER]" | tee "$LOGDIR/launch-activity.txt"
+          echo "== monkey attempt =="
+          adb -s "$ADB_DEVICE" shell monkey -p com.roblox.client -c android.intent.category.LAUNCHER 1 > "$LOGDIR/monkey.log" 2>&1; echo "monkey exit=$?" | tee -a "$LOGDIR/monkey.log"
+          sleep 5
+          echo "== resumed activity after monkey =="
+          adb -s "$ADB_DEVICE" shell dumpsys activity activities 2>/dev/null | grep -i -A2 "mResumedActivity" | head -5 | tee "$LOGDIR/resumed-after-monkey.txt" || true
+          if ! grep -qi "com.roblox.client" "$LOGDIR/resumed-after-monkey.txt"; then
+            echo "monkey did not bring Roblox forward — trying am start" | tee "$LOGDIR/am-start.log"
+            if [ -n "$LAUNCHER" ] && [ "$LAUNCHER" != "No activity found." ]; then
+              adb -s "$ADB_DEVICE" shell am start -n "$LAUNCHER" >> "$LOGDIR/am-start.log" 2>&1; echo "am start -n exit=$?" | tee -a "$LOGDIR/am-start.log"
+            else
+              adb -s "$ADB_DEVICE" shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER com.roblox.client >> "$LOGDIR/am-start.log" 2>&1; echo "am start intent exit=$?" | tee -a "$LOGDIR/am-start.log"
+            fi
+            sleep 10
+            adb -s "$ADB_DEVICE" shell dumpsys activity activities 2>/dev/null | grep -i -A2 "mResumedActivity" | head -5 | tee "$LOGDIR/resumed-after-amstart.txt" || true
+          fi
           sleep 45
           adb -s "$ADB_DEVICE" shell dumpsys activity activities 2>/dev/null | grep -i -A3 "ResumedActivity\|mFocusedApp" | head -20 | tee "$LOGDIR/focused-app.txt" || true
           adb -s "$ADB_DEVICE" exec-out screencap -p > "$LOGDIR/screenshot.png" 2>/dev/null || echo "screencap failed"
-          adb -s "$ADB_DEVICE" logcat -d -t 3000 > "$LOGDIR/logcat.txt" 2>&1 || adb -s "$ADB_DEVICE" logcat -d > "$LOGDIR/logcat.txt" 2>&1 || true
+          adb -s "$ADB_DEVICE" shell ps -A 2>/dev/null | grep -i roblox | tee "$LOGDIR/roblox-ps.txt" || echo "no roblox process" | tee "$LOGDIR/roblox-ps.txt"
+          adb -s "$ADB_DEVICE" logcat -d -t 5000 > "$LOGDIR/logcat.txt" 2>&1 || adb -s "$ADB_DEVICE" logcat -d > "$LOGDIR/logcat.txt" 2>&1 || true
           ls -la "$LOGDIR/"
 
       - name: Summary
