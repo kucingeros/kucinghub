@@ -1,44 +1,38 @@
-# Tes install Delta (arm64-only) di host Linux ARM64.
+# Tes install Delta (arm64-only) via REDROID + Docker di host Linux ARM64.
 # Runner: ubuntu-24.04-arm (4 vCPU, 16 GB RAM, gratis untuk repo publik).
-# Alasan: di host ARM64, image Android arm64 jalan native — Delta arm64-v8a
-# tidak butuh ARM translation (yang menjadi blocker di semua emulator x86:
-# light24 gagal INSTALL_FAILED_NO_MATCHING_ABIS, light26 x86 juga gagal).
+#
+# KENAPA REDROID (v6, 2026-12-07): rute emulator SDK MATI TOTAL (run #1–#4).
+# Run #4 gagal step 8 karena binary emulator aarch64 dari ci.android.com
+# tidak ada — dan TERBUKTI kelima build aarch64 terakhir di grid
+# aosp-emu-master-dev (13288691, 13283291, 13281746, 13279406, 13279393;
+# branch berhenti 2025-03-29) artifact-nya sudah dihapus dari GCS
+# (NoSuchKey, diverifikasi langsung dari VM). Paket emulator resmi
+# sdkmanager x86_64-only. Redroid menyingkirkan masalah itu: tidak ada
+# binary emulator, tidak ada QEMU, tidak butuh /dev/kvm — Android jalan
+# sebagai container di atas kernel host runner, dan di host ARM64 image
+# Redroid arm64 jalan native (Delta arm64-v8a tanpa translation).
+#
+# BUKTI RUTE INI PERNAH JALAN di GitHub-hosted runner:
+# clearbluejar.github.io "Desuperpacking Meta Superpacked APKs with
+# GitHub Actions" (2023-06-30): runner ubuntu-latest, perintah yang sama
+# persis (docker run --privileged + adb connect + install --abi arm64-v8a),
+# tanpa langkah modprobe — Docker sudah ter-install, --privileged
+# diizinkan, binder tersedia di kernel runner. CAVEAT: preseden itu
+# x86_64 tahun 2023; runner ARM 2026 belum terbukti — karena itu v6
+# punya step "Kernel / binder probe" yang mencatat /dev/binder* +
+# hasil modprobe ke artifact SEBELUM container dijalankan, dan step
+# "Start Redroid" gagal cepat kalau container langsung exit.
+#
 # TIDAK ADA login Roblox / kredensial / key Delta di workflow ini.
-# Hanya: boot emulator, verifikasi APK, adb install, coba launch, kumpulkan log.
-#
-# v2 (2026-12-07): perbaikan run #1 — step "Install Android SDK cmdline-tools"
-# gagal exit 127 karena 'sdkmanager' dipanggil di step yang sama dengan
-# penambahan $GITHUB_PATH (yang baru berlaku di step BERIKUTNYA).
-# Perbaikan: export PATH di dalam step itu sebelum memanggil sdkmanager.
-#
-# v3 (2026-12-07): perbaikan run #2 — run gagal di step 9 "Create AVD",
-# exit code 1 (job 146342016218, anchor log #step:9:36). Raw log tidak bisa
-# diambil (logs API 403 rate-limit IP egress bersama; halaman job gagal
-# di-fetch), jadi akar masalah pastinya belum terbukti. Perubahan v3:
-#  (a) step 7: verifikasi image benar-benar ada di disk (ls IMG_DIR) — gagal
-#      cepat dengan pesan jelas kalau image tidak terinstal;
-#  (b) step 9: diagnosa dulu (list target/device, ls image dir, df),
-#      avdmanager --verbose, coba TANPA --device dulu (tidak tergantung
-#      definisi device yang mungkin tidak ada di emulator build ci.android.com),
-#      baru pixel / pixel_7; tiap percobaan punya file log sendiri;
-#      grep terakhir dibuat non-fatal (|| true) agar tidak menutup step.
-# Tidak ada perubahan lain (image API 30 arm64, emulator aarch64 build
-# 13288691, AVD, boot, install, launch tetap sama).
-#
-# v4 (2026-12-07): perbaikan run #3 — KOREKSI diagnosis: artifact run #3
-# (sdkmanager-image.log + avd-create-*.log, dibaca langsung dari zip)
-# membuktikan image API 30 TERINSTAL 100%, run gagal di step 9 "Create AVD"
-# dengan "Error: emulator package must be installed!" — binary emulator
-# aarch64 dari ci.android.com TIDAK ADA di $ANDROID_HOME/emulator/emulator
-# (emulator-version.txt: "No such file or directory"), tapi step 8 "lolos"
-# karena rantai dl_one tidak pernah mem-fail step kalau semua unduhan gagal.
-# Perubahan v4: (1) step 7: cek package di repo, retry 1x per package,
-# log di-tee, perbaiki bug path v3 (IMG_DIR dobel 'system-images/…');
-# (2) step 8: buktikan binary emulator ada (cari + pindahkan kalau hasil
-# unzip mendarat di tempat lain), wajibkan package.xml, gagal cepat
-# kalau binary tetap hilang — jangan lanjut diam-diam ke step 9.
+# Hanya: boot Redroid, verifikasi APK, adb install, coba launch, kumpulkan log.
+# Catatan: Redroid TIDAK menyertakan Google Play Services. Manifest Delta
+# mendeklarasikan permission GMS (AD_ID, BILLING) dan satu sumber pihak
+# ketiga mengklaim Roblox butuh Play Services — belum terverifikasi dari
+# sumber primer, jadi v6 mencoba dulu TANPA GMS; kalau logcat membuktikan
+# crash karena GMS, fallback v6.1 = build image GApps dengan
+# ayasa520/redroid-script (OpenGapps, hanya terkonfirmasi untuk 11.0.0).
 
-name: Delta ARM64 test
+name: Delta ARM64 test (Redroid)
 
 on:
   push:
@@ -49,13 +43,17 @@ on:
 jobs:
   delta-arm:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 180
+    timeout-minutes: 120
     env:
-      ANDROID_HOME: ${{ github.workspace }}/android-sdk
       DELTA_URL: https://deltaexecuter.org/apk-files/Delta-2.747.1486.apk
       DELTA_SHA256: b8e42b42ba373e42d7f06d8446813ec9a011a78d35360445b4b2d95cdb64327f
       DELTA_SIZE: 166242352
       LOGDIR: ${{ github.workspace }}/delta-test-logs
+      # Redroid 11.0.0 (Android 11 / API 30), image arm64, pin digest
+      # (tag 11.0.0-latest bisa bergerak; digest ini = manifest arm64
+      # yang diverifikasi via Docker Hub API 2026-12-07).
+      REDROID_IMAGE: redroid/redroid:11.0.0-latest@sha256:f070231146ba5043bdb225a1f51c77ef0765c1157131b26cb827078bf536c922
+      ADB_DEVICE: localhost:5555
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -63,203 +61,83 @@ jobs:
       - name: Host info
         run: |
           uname -m
+          uname -r
           nproc
           free -h
           df -h .
-          ls /dev/kvm 2>&1 || echo "no /dev/kvm (expected: no nested virt on ARM runners)"
+          docker --version
           mkdir -p "$LOGDIR"
+          ls /dev/kvm 2>&1 || echo "no /dev/kvm (expected — Redroid does not need KVM)"
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
+      - name: Kernel / binder probe (best-effort, never fails the job)
+        run: |
+          {
+            echo "== /dev/binder* /dev/ashmem before modprobe =="
+            ls -l /dev/binder* /dev/ashmem 2>&1 || true
+            echo "== /sys/fs/binder =="
+            ls -l /sys/fs/binder 2>&1 || true
+            echo "== kernel config (binder/ashmem) =="
+            zcat /proc/config.gz 2>/dev/null | grep -iE "binder|ashmem" || grep -iE "binder|ashmem" /boot/config-$(uname -r) 2>/dev/null || echo "(kernel config not readable)"
+            echo "== trying linux-modules-extra + modprobe (best-effort) =="
+            sudo apt-get update -qq 2>&1 | tail -2 || echo "apt update failed (non-fatal)"
+            sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" 2>&1 | tail -3 || echo "linux-modules-extra install failed (non-fatal)"
+            sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" 2>&1 || echo "modprobe binder_linux FAILED (non-fatal — see below)"
+            sudo modprobe ashmem_linux 2>&1 || echo "modprobe ashmem_linux FAILED (non-fatal)"
+            echo "== /dev/binder* /dev/ashmem after modprobe =="
+            ls -l /dev/binder* /dev/ashmem 2>&1 || echo "NO binder/ashmem devices present"
+          } | tee "$LOGDIR/binder-probe.txt"
 
       - name: Install host tools (adb aarch64-native dari Ubuntu)
         run: |
-          sudo apt-get update -qq
           sudo apt-get install -y -qq adb unzip curl ca-certificates
           adb --version
-          java -version
+          java -version || true
 
-      - name: Install Android SDK cmdline-tools
+      - name: Pull Redroid image (arm64, digest-pinned)
         run: |
-          mkdir -p "$ANDROID_HOME/cmdline-tools"
-          cd "$ANDROID_HOME/cmdline-tools"
-          curl -fsSL -o cmdline-tools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
-          unzip -q cmdline-tools.zip -d tmp-extract
-          mv tmp-extract/cmdline-tools latest
-          rm -rf tmp-extract cmdline-tools.zip
-          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
-          echo "$ANDROID_HOME/emulator" >> "$GITHUB_PATH"
-          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
-          # FIX v2 (run #1 gagal exit 127 di sini): $GITHUB_PATH baru berlaku
-          # di step BERIKUTNYA, bukan di shell step ini — 'sdkmanager' belum
-          # ada di PATH saat baris ini dieksekusi. Export PATH di dalam step.
-          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
-          sdkmanager --version
+          docker pull "$REDROID_IMAGE" 2>&1 | tee "$LOGDIR/redroid-pull.txt" || \
+            (echo "pull failed, retrying once in 10s..." && sleep 10 && docker pull "$REDROID_IMAGE" 2>&1 | tee -a "$LOGDIR/redroid-pull.txt")
+          docker image inspect "$REDROID_IMAGE" --format 'RepoDigest: {{.RepoDigests}} Arch: {{.Architecture}} Size: {{.Size}}' | tee "$LOGDIR/redroid-image.txt"
+          docker images redroid/redroid | tee -a "$LOGDIR/redroid-image.txt"
 
-      - name: Accept licenses, install system image (API 30 arm64, fallback API 34)
+      - name: Start Redroid container
         run: |
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          echo "== packages available =="
-          sdkmanager --list 2>/dev/null | grep -E "system-images;android-(30|34);default;arm64-v8a" | tee "$LOGDIR/image-available.txt" || echo "WARN: image package not listed by sdkmanager --list"
-          install_image() {
-            local pkg="$1" attempt
-            for attempt in 1 2; do
-              echo "== install attempt $attempt: $pkg =="
-              if sdkmanager --verbose "$pkg" 2>&1 | tee -a "$LOGDIR/sdkmanager-image.log"; then
-                return 0
-              fi
-              echo "attempt $attempt for $pkg failed, retrying in 10s..."
-              sleep 10
-            done
-            return 1
-          }
-          IMAGE='system-images;android-30;default;arm64-v8a'
-          : > "$LOGDIR/sdkmanager-image.log"
-          if ! install_image "$IMAGE"; then
-            echo "API 30 image failed after retries, falling back to API 34"
-            IMAGE='system-images;android-34;default;arm64-v8a'
-            if ! install_image "$IMAGE"; then
-              echo "ERROR: sdkmanager failed to install BOTH API 30 and API 34 images — see sdkmanager-image.log above" | tee "$LOGDIR/image-install-failed.txt"
-              exit 1
-            fi
-          fi
-          echo "DELTA_IMAGE=$IMAGE" >> "$GITHUB_ENV"
-          echo "Image used: $IMAGE"
-          sdkmanager --list_installed 2>/dev/null | grep -i system-images | tee "$LOGDIR/installed-images.txt" || true
-          # v3: buktikan image benar-benar ada di disk (run #2 gagal di Create
-          # AVD — kemungkinan avdmanager tidak menemukan package image).
-          # v4: path diperbaiki + kalau dir tidak ada, tampilkan isi
-          # system-images/ untuk diagnosa sebelum gagal.
-          IMG_DIR="$ANDROID_HOME/$(echo "$IMAGE" | tr ';' '/')"
-          echo "IMG_DIR=$IMG_DIR"
-          if [ -d "$IMG_DIR" ]; then
-            ls -la "$IMG_DIR" | tee "$LOGDIR/image-dir.txt"
-          else
-            echo "ERROR: image dir missing: $IMG_DIR" | tee "$LOGDIR/image-dir.txt"
-            find "$ANDROID_HOME/system-images" -maxdepth 3 2>/dev/null | tee -a "$LOGDIR/image-dir.txt" || true
+          mkdir -p "${{ github.workspace }}/redroid-data"
+          docker run -d --name delta-redroid --rm --privileged \
+            -v "${{ github.workspace }}/redroid-data:/data" \
+            -p 5555:5555 \
+            "$REDROID_IMAGE" \
+            androidboot.redroid_width=720 \
+            androidboot.redroid_height=1280 \
+            androidboot.redroid_dpi=320 \
+            androidboot.redroid_fps=30 \
+            androidboot.redroid_gpu_mode=guest \
+            2>&1 | tee "$LOGDIR/redroid-start.txt"
+          sleep 10
+          docker ps -a | tee -a "$LOGDIR/redroid-start.txt"
+          if [ "$(docker inspect -f '{{.State.Running}}' delta-redroid 2>/dev/null)" != "true" ]; then
+            echo "FATAL: Redroid container is not running" | tee "$LOGDIR/redroid-start-failed.txt"
+            docker logs delta-redroid 2>&1 | tail -100 | tee -a "$LOGDIR/redroid-start-failed.txt" || true
             exit 1
           fi
+          docker logs delta-redroid 2>&1 | tail -50 | tee "$LOGDIR/redroid-logs-early.txt" || true
 
-      - name: Install aarch64 emulator binary (ci.android.com)
-        run: |
-          EMU_BUILD=13288691
-          dl_one() {
-            curl -fsSL -o /tmp/emulator-aarch64.zip "$1" && unzip -q -o /tmp/emulator-aarch64.zip -d "$ANDROID_HOME/" && return 0
-            return 1
-          }
-          if dl_one "https://ci.android.com/builds/submitted/${EMU_BUILD}/emulator-linux_aarch64_gfxstream/latest/sdk-repo-linux_aarch64-emulator-${EMU_BUILD}.zip"; then
-            echo "emulator aarch64 (gfxstream, build $EMU_BUILD) OK"
-          elif dl_one "https://ci.android.com/builds/submitted/${EMU_BUILD}/emulator-linux_aarch64/latest/sdk-repo-linux_aarch64-emulator-${EMU_BUILD}.zip"; then
-            echo "emulator aarch64 (plain, build $EMU_BUILD) OK"
-          else
-            echo "Pinned build failed, trying latest from grid"
-            GRID_JSON=$(curl -fsSL "https://ci.android.com/builds/branches/aosp-emu-master-dev/grid" || echo "")
-            LATEST=$(echo "$GRID_JSON" | python3 -c "import sys,re; m=re.findall(r'\"buildId\":\s*\"?(\d+)', sys.stdin.read()); print(m[0] if m else '')" 2>/dev/null || echo "")
-            if [ -n "$LATEST" ]; then
-              dl_one "https://ci.android.com/builds/submitted/${LATEST}/emulator-linux_aarch64_gfxstream/latest/sdk-repo-linux_aarch64-emulator-${LATEST}.zip" || \
-              dl_one "https://ci.android.com/builds/submitted/${LATEST}/emulator-linux_aarch64/latest/sdk-repo-linux_aarch64-emulator-${LATEST}.zip"
-            fi
-          fi
-          # v4b (run #3: step ini "lolos" padahal binary emulator TIDAK ADA —
-          # emulator-version.txt berisi "No such file or directory", lalu
-          # step 9 gagal "emulator package must be installed!". Rantai
-          # dl_one di atas tidak pernah mem-fail step kalau SEMUA unduhan
-          # gagal. Perbaikan: buktikan binary ada, kalau tidak, cari di
-          # mana hasil unzip mendarat, pindahkan ke tempatnya, atau gagal
-          # cepat dengan diagnosa — jangan lanjut diam-diam.)
-          ls -la /tmp/emulator-aarch64.zip 2>&1 | tee "$LOGDIR/emulator-zip.txt" || echo "WARN: no emulator zip downloaded" | tee "$LOGDIR/emulator-zip.txt"
-          unzip -l /tmp/emulator-aarch64.zip 2>/dev/null | head -20 | tee -a "$LOGDIR/emulator-zip.txt" || true
-          echo "== emulator dir tree (maxdepth 3) ==" | tee "$LOGDIR/emulator-tree.txt"
-          find "$ANDROID_HOME/emulator" -maxdepth 3 2>/dev/null | tee -a "$LOGDIR/emulator-tree.txt" || echo "(no $ANDROID_HOME/emulator dir)" | tee -a "$LOGDIR/emulator-tree.txt"
-          if [ ! -x "$ANDROID_HOME/emulator/emulator" ]; then
-            FOUND=$(find "$ANDROID_HOME" -name emulator -type f 2>/dev/null | head -1 || echo "")
-            if [ -n "$FOUND" ] && [ "$FOUND" != "$ANDROID_HOME/emulator/emulator" ]; then
-              echo "emulator binary found elsewhere: $FOUND — moving into place" | tee -a "$LOGDIR/emulator-tree.txt"
-              mkdir -p "$ANDROID_HOME/emulator"
-              EMU_DIR=$(dirname "$FOUND")
-              cp -a "$EMU_DIR"/. "$ANDROID_HOME/emulator"/ 2>/dev/null || cp "$FOUND" "$ANDROID_HOME/emulator/emulator"
-              chmod +x "$ANDROID_HOME/emulator/emulator" 2>/dev/null || true
-            fi
-          fi
-          if [ ! -x "$ANDROID_HOME/emulator/emulator" ]; then
-            echo "FATAL: emulator binary missing after all downloads — see emulator-zip.txt / emulator-tree.txt" | tee "$LOGDIR/emulator-missing.txt"
-            exit 1
-          fi
-          curl -fsSL 'https://chromium.googlesource.com/android_tools/+/refs/heads/main/sdk/emulator/package.xml?format=TEXT' 2>/dev/null | base64 -d > "$ANDROID_HOME/emulator/package.xml" 2>/dev/null || echo "package.xml fetch skipped (non-fatal)"
-          if [ ! -f "$ANDROID_HOME/emulator/package.xml" ]; then
-            echo "FATAL: emulator/package.xml missing — avdmanager will refuse ('emulator package must be installed')" | tee "$LOGDIR/emulator-missing.txt"
-            exit 1
-          fi
-          "$ANDROID_HOME/emulator/emulator" -version 2>&1 | head -5 | tee "$LOGDIR/emulator-version.txt"
-          file "$ANDROID_HOME/emulator/qemu/linux-aarch64/qemu-system-aarch64" 2>/dev/null | tee -a "$LOGDIR/emulator-version.txt" || true
-
-      - name: Create AVD
-        run: |
-          # v3 (run #2 gagal di step ini, exit 1): diagnosa dulu sebelum create,
-          # pakai --verbose, coba TANPA --device dulu (tidak tergantung definisi
-          # device yang mungkin tidak ada di emulator build ci.android.com),
-          # baru pixel / pixel_7. Tiap percobaan punya file log sendiri.
-          # Grep terakhir dibuat non-fatal (|| true).
-          set +e
-          echo "== DELTA_IMAGE=[$DELTA_IMAGE] ANDROID_HOME=[$ANDROID_HOME] =="
-          df -h . "$HOME" 2>&1 | tee "$LOGDIR/disk.txt" || true
-          echo "== installed system images =="
-          sdkmanager --list_installed 2>/dev/null | grep -i system-images | tee "$LOGDIR/installed-images-again.txt" || true
-          echo "== avdmanager list target =="
-          avdmanager list target 2>&1 | tee "$LOGDIR/avd-list-target.txt" || true
-          echo "== avdmanager list device =="
-          avdmanager list device 2>&1 | tee "$LOGDIR/avd-list-device.txt" || true
-          echo "== image dir on disk =="
-          ls -la "$ANDROID_HOME/system-images/" 2>&1 | tee "$LOGDIR/image-ls.txt" || true
-          echo "== creating AVD (verbose) =="
-          echo no | avdmanager --verbose create avd -n deltaarm -k "$DELTA_IMAGE" --force > "$LOGDIR/avd-create-nodevice.log" 2>&1
-          AVD_RC=$?
-          echo "attempt no-device rc=$AVD_RC"
-          if [ $AVD_RC -ne 0 ]; then
-            echo no | avdmanager --verbose create avd -n deltaarm -k "$DELTA_IMAGE" --device "pixel" --force > "$LOGDIR/avd-create-pixel.log" 2>&1
-            AVD_RC=$?
-            echo "attempt pixel rc=$AVD_RC"
-          fi
-          if [ $AVD_RC -ne 0 ]; then
-            echo no | avdmanager --verbose create avd -n deltaarm -k "$DELTA_IMAGE" --device "pixel_7" --force > "$LOGDIR/avd-create-pixel7.log" 2>&1
-            AVD_RC=$?
-            echo "attempt pixel_7 rc=$AVD_RC"
-          fi
-          set -e
-          echo "== avd-create logs =="
-          cat "$LOGDIR"/avd-create-*.log || true
-          echo "== avd list =="
-          avdmanager list avd 2>&1 | tee "$LOGDIR/avd-list.txt" || true
-          ls -la "$HOME/.android/avd/" 2>&1 | tee "$LOGDIR/avd-dir.txt" || true
-          AVD_INI="$HOME/.android/avd/deltaarm.avd/config.ini"
-          if [ ! -f "$AVD_INI" ]; then
-            echo "AVD creation failed (rc=$AVD_RC), no config.ini — see avd-create logs above" | tee "$LOGDIR/avd-failed.txt"
-            exit 1
-          fi
-          if grep -q "^hw.ramSize=" "$AVD_INI"; then sed -i 's/^hw.ramSize=.*/hw.ramSize=4096/' "$AVD_INI"; else echo "hw.ramSize=4096" >> "$AVD_INI"; fi
-          if grep -q "^disk.dataPartition.size=" "$AVD_INI"; then sed -i 's/^disk.dataPartition.size=.*/disk.dataPartition.size=6G/' "$AVD_INI"; else echo "disk.dataPartition.size=6G" >> "$AVD_INI"; fi
-          grep -E "hw.ramSize|disk.dataPartition|abi.type|image.sysdir" "$AVD_INI" | tee "$LOGDIR/avd-config.txt" || true
-
-      - name: Boot emulator (headless, TCG, max ~25 menit)
+      - name: Wait for Redroid boot (max ~10 menit)
         run: |
           set +e
-          emulator -avd deltaarm -no-window -no-accel -gpu swiftshader_indirect -no-snapshot -no-metrics -memory 4096 > "$LOGDIR/emulator.log" 2>&1 &
-          echo $! > /tmp/emulator.pid
+          adb connect "$ADB_DEVICE" 2>&1 | tee "$LOGDIR/adb-connect.txt" || true
           BOOTED=0
-          for i in $(seq 1 100); do
+          for i in $(seq 1 40); do
             sleep 15
-            if [ "$(timeout 10 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then BOOTED=1; break; fi
+            if [ "$(timeout 10 adb -s "$ADB_DEVICE" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then BOOTED=1; break; fi
           done
           echo "BOOTED=$BOOTED" | tee "$LOGDIR/boot-status.txt"
           adb devices -l | tee "$LOGDIR/adb-devices.txt" || true
           if [ "$BOOTED" = "1" ]; then
-            echo "Emulator booted after ~$((i * 15)) seconds"
+            echo "Redroid booted after ~$((i * 15)) seconds"
           else
-            echo "Emulator did NOT boot within 25 minutes — see emulator.log"
-            tail -100 "$LOGDIR/emulator.log" || true
+            echo "Redroid did NOT boot within 10 minutes — see docker logs"
+            docker logs delta-redroid 2>&1 | tail -200 | tee "$LOGDIR/redroid-logs-bootfail.txt" || true
           fi
           echo "BOOT_STATUS=$BOOTED" >> "$GITHUB_ENV"
 
@@ -267,13 +145,13 @@ jobs:
         if: env.BOOT_STATUS == '1'
         run: |
           {
-            echo "== abilist =="; adb shell getprop ro.product.cpu.abilist
-            echo "== abi =="; adb shell getprop ro.product.cpu.abi
-            echo "== sdk =="; adb shell getprop ro.build.version.sdk
-            echo "== release =="; adb shell getprop ro.build.version.release
-            echo "== native bridge =="; adb shell getprop ro.dalvik.vm.native.bridge
-            echo "== model =="; adb shell getprop ro.product.model
-            echo "== free mem =="; adb shell cat /proc/meminfo | head -3
+            echo "== abilist =="; adb -s "$ADB_DEVICE" shell getprop ro.product.cpu.abilist
+            echo "== abi =="; adb -s "$ADB_DEVICE" shell getprop ro.product.cpu.abi
+            echo "== sdk =="; adb -s "$ADB_DEVICE" shell getprop ro.build.version.sdk
+            echo "== release =="; adb -s "$ADB_DEVICE" shell getprop ro.build.version.release
+            echo "== model =="; adb -s "$ADB_DEVICE" shell getprop ro.product.model
+            echo "== brand =="; adb -s "$ADB_DEVICE" shell getprop ro.product.brand
+            echo "== free mem =="; adb -s "$ADB_DEVICE" shell cat /proc/meminfo | head -3
           } | tee "$LOGDIR/device-info.txt"
 
       - name: Download + verify Delta APK
@@ -291,12 +169,12 @@ jobs:
         if: env.BOOT_STATUS == '1'
         run: |
           set +e
-          adb install -r Delta-2.747.1486.apk > "$LOGDIR/install.log" 2>&1
+          adb -s "$ADB_DEVICE" install -r Delta-2.747.1486.apk > "$LOGDIR/install.log" 2>&1
           echo $? > "$LOGDIR/install-exit-code.txt"
           cat "$LOGDIR/install.log"
           if [ "$(cat "$LOGDIR/install-exit-code.txt")" = "0" ]; then
             echo "INSTALL_STATUS=SUCCESS" >> "$GITHUB_ENV"
-            adb shell pm list packages | grep -i roblox | tee "$LOGDIR/pm-roblox.txt" || true
+            adb -s "$ADB_DEVICE" shell pm list packages | grep -i roblox | tee "$LOGDIR/pm-roblox.txt" || true
           else
             echo "INSTALL_STATUS=FAILED" >> "$GITHUB_ENV"
           fi
@@ -306,33 +184,39 @@ jobs:
         if: env.BOOT_STATUS == '1' && env.INSTALL_STATUS == 'SUCCESS'
         run: |
           set +e
-          adb shell monkey -p com.roblox.client -c android.intent.category.LAUNCHER 1 > "$LOGDIR/monkey.log" 2>&1 || true
+          adb -s "$ADB_DEVICE" shell monkey -p com.roblox.client -c android.intent.category.LAUNCHER 1 > "$LOGDIR/monkey.log" 2>&1 || true
           sleep 45
-          adb shell dumpsys activity activities 2>/dev/null | grep -i -A3 "ResumedActivity\|mFocusedApp" | head -20 | tee "$LOGDIR/focused-app.txt" || true
-          adb exec-out screencap -p > "$LOGDIR/screenshot.png" 2>/dev/null || echo "screencap failed"
-          adb logcat -d -t 3000 > "$LOGDIR/logcat.txt" 2>&1 || adb logcat -d > "$LOGDIR/logcat.txt" 2>&1 || true
+          adb -s "$ADB_DEVICE" shell dumpsys activity activities 2>/dev/null | grep -i -A3 "ResumedActivity\|mFocusedApp" | head -20 | tee "$LOGDIR/focused-app.txt" || true
+          adb -s "$ADB_DEVICE" exec-out screencap -p > "$LOGDIR/screenshot.png" 2>/dev/null || echo "screencap failed"
+          adb -s "$ADB_DEVICE" logcat -d -t 3000 > "$LOGDIR/logcat.txt" 2>&1 || adb -s "$ADB_DEVICE" logcat -d > "$LOGDIR/logcat.txt" 2>&1 || true
           ls -la "$LOGDIR/"
 
       - name: Summary
         if: always()
         run: |
           {
-            echo "## Delta ARM64 test"
+            echo "## Delta ARM64 test (Redroid)"
             echo ""
             echo "- Runner: ubuntu-24.04-arm (\`$(uname -m)\`)"
-            echo "- Image: ${DELTA_IMAGE:-unknown}"
+            echo "- Redroid: 11.0.0 arm64 (digest-pinned), gpu_mode=guest (software)"
             echo "- Boot: ${BOOT_STATUS:-unknown}"
             echo "- Install: ${INSTALL_STATUS:-not attempted}"
             echo "- APK: Delta 2.747.1486, size + SHA256 verified in step 'Download + verify Delta APK'"
             echo ""
-            echo "Logs & screenshot: see job artifacts (delta-arm-test-logs)."
+            echo "Logs & screenshot: see job artifacts (delta-redroid-test-logs)."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: delta-arm-test-logs
+          name: delta-redroid-test-logs
           path: delta-test-logs/
           if-no-files-found: warn
           retention-days: 7
+
+      - name: Cleanup container
+        if: always()
+        run: |
+          docker stop delta-redroid 2>/dev/null || true
+          docker ps -a 2>/dev/null || true
