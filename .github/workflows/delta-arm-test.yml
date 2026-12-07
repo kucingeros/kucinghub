@@ -1,0 +1,213 @@
+# Tes install Delta (arm64-only) di host Linux ARM64.
+# Runner: ubuntu-24.04-arm (4 vCPU, 16 GB RAM, gratis untuk repo publik).
+# Alasan: di host ARM64, image Android arm64 jalan native — Delta arm64-v8a
+# tidak butuh ARM translation (yang menjadi blocker di semua emulator x86:
+# light24 gagal INSTALL_FAILED_NO_MATCHING_ABIS, light26 x86 juga gagal).
+# TIDAK ADA login Roblox / kredensial / key Delta di workflow ini.
+# Hanya: boot emulator, verifikasi APK, adb install, coba launch, kumpulkan log.
+
+name: Delta ARM64 test
+
+on:
+  push:
+    paths:
+      - '.github/workflows/delta-arm-test.yml'
+  workflow_dispatch:
+
+jobs:
+  delta-arm:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    env:
+      ANDROID_HOME: ${{ github.workspace }}/android-sdk
+      DELTA_URL: https://deltaexecuter.org/apk-files/Delta-2.747.1486.apk
+      DELTA_SHA256: b8e42b42ba373e42d7f06d8446813ec9a011a78d35360445b4b2d95cdb64327f
+      DELTA_SIZE: 166242352
+      LOGDIR: ${{ github.workspace }}/delta-test-logs
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Host info
+        run: |
+          uname -m
+          nproc
+          free -h
+          df -h .
+          ls /dev/kvm 2>&1 || echo "no /dev/kvm (expected: no nested virt on ARM runners)"
+          mkdir -p "$LOGDIR"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install host tools (adb aarch64-native dari Ubuntu)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq adb unzip curl ca-certificates
+          adb --version
+          java -version
+
+      - name: Install Android SDK cmdline-tools
+        run: |
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+          cd "$ANDROID_HOME/cmdline-tools"
+          curl -fsSL -o cmdline-tools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          unzip -q cmdline-tools.zip -d tmp-extract
+          mv tmp-extract/cmdline-tools latest
+          rm -rf tmp-extract cmdline-tools.zip
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/emulator" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          sdkmanager --version
+
+      - name: Accept licenses, install system image (API 30 arm64, fallback API 34)
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          IMAGE='system-images;android-30;default;arm64-v8a'
+          if ! sdkmanager "$IMAGE" > "$LOGDIR/sdkmanager-image.log" 2>&1; then
+            echo "API 30 image failed, falling back to API 34"
+            IMAGE='system-images;android-34;default;arm64-v8a'
+            sdkmanager "$IMAGE" > "$LOGDIR/sdkmanager-image.log" 2>&1
+          fi
+          echo "DELTA_IMAGE=$IMAGE" >> "$GITHUB_ENV"
+          echo "Image used: $IMAGE"
+          sdkmanager --list_installed 2>/dev/null | grep -i system-images | tee "$LOGDIR/installed-images.txt" || true
+
+      - name: Install aarch64 emulator binary (ci.android.com)
+        run: |
+          EMU_BUILD=13288691
+          dl_one() {
+            curl -fsSL -o /tmp/emulator-aarch64.zip "$1" && unzip -q -o /tmp/emulator-aarch64.zip -d "$ANDROID_HOME/" && return 0
+            return 1
+          }
+          if dl_one "https://ci.android.com/builds/submitted/${EMU_BUILD}/emulator-linux_aarch64_gfxstream/latest/sdk-repo-linux_aarch64-emulator-${EMU_BUILD}.zip"; then
+            echo "emulator aarch64 (gfxstream, build $EMU_BUILD) OK"
+          elif dl_one "https://ci.android.com/builds/submitted/${EMU_BUILD}/emulator-linux_aarch64/latest/sdk-repo-linux_aarch64-emulator-${EMU_BUILD}.zip"; then
+            echo "emulator aarch64 (plain, build $EMU_BUILD) OK"
+          else
+            echo "Pinned build failed, trying latest from grid"
+            GRID_JSON=$(curl -fsSL "https://ci.android.com/builds/branches/aosp-emu-master-dev/grid" || echo "")
+            LATEST=$(echo "$GRID_JSON" | python3 -c "import sys,re; m=re.findall(r'\"buildId\":\s*\"?(\d+)', sys.stdin.read()); print(m[0] if m else '')" 2>/dev/null || echo "")
+            if [ -n "$LATEST" ]; then
+              dl_one "https://ci.android.com/builds/submitted/${LATEST}/emulator-linux_aarch64_gfxstream/latest/sdk-repo-linux_aarch64-emulator-${LATEST}.zip" || \
+              dl_one "https://ci.android.com/builds/submitted/${LATEST}/emulator-linux_aarch64/latest/sdk-repo-linux_aarch64-emulator-${LATEST}.zip"
+            fi
+          fi
+          curl -fsSL 'https://chromium.googlesource.com/android_tools/+/refs/heads/main/sdk/emulator/package.xml?format=TEXT' 2>/dev/null | base64 -d > "$ANDROID_HOME/emulator/package.xml" 2>/dev/null || echo "package.xml fetch skipped (non-fatal)"
+          "$ANDROID_HOME/emulator/emulator" -version 2>&1 | head -5 | tee "$LOGDIR/emulator-version.txt"
+          file "$ANDROID_HOME/emulator/qemu/linux-aarch64/qemu-system-aarch64" 2>/dev/null || true
+
+      - name: Create AVD
+        run: |
+          set +e
+          echo no | avdmanager create avd -n deltaarm -k "$DELTA_IMAGE" --device "pixel_7" --force > "$LOGDIR/avd-create.log" 2>&1
+          if [ $? -ne 0 ]; then
+            echo no | avdmanager create avd -n deltaarm -k "$DELTA_IMAGE" --device "pixel" --force > "$LOGDIR/avd-create.log" 2>&1
+          fi
+          if [ $? -ne 0 ]; then
+            echo no | avdmanager create avd -n deltaarm -k "$DELTA_IMAGE" --force > "$LOGDIR/avd-create.log" 2>&1
+          fi
+          set -e
+          cat "$LOGDIR/avd-create.log"
+          AVD_INI="$HOME/.android/avd/deltaarm.avd/config.ini"
+          [ -f "$AVD_INI" ] || { echo "AVD creation failed, no config.ini"; exit 1; }
+          if grep -q "^hw.ramSize=" "$AVD_INI"; then sed -i 's/^hw.ramSize=.*/hw.ramSize=4096/' "$AVD_INI"; else echo "hw.ramSize=4096" >> "$AVD_INI"; fi
+          if grep -q "^disk.dataPartition.size=" "$AVD_INI"; then sed -i 's/^disk.dataPartition.size=.*/disk.dataPartition.size=6G/' "$AVD_INI"; else echo "disk.dataPartition.size=6G" >> "$AVD_INI"; fi
+          grep -E "hw.ramSize|disk.dataPartition|abi.type|image.sysdir" "$AVD_INI" | tee "$LOGDIR/avd-config.txt"
+
+      - name: Boot emulator (headless, TCG, max ~25 menit)
+        run: |
+          set +e
+          emulator -avd deltaarm -no-window -no-accel -gpu swiftshader_indirect -no-snapshot -no-metrics -memory 4096 > "$LOGDIR/emulator.log" 2>&1 &
+          echo $! > /tmp/emulator.pid
+          BOOTED=0
+          for i in $(seq 1 100); do
+            sleep 15
+            if [ "$(timeout 10 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then BOOTED=1; break; fi
+          done
+          echo "BOOTED=$BOOTED" | tee "$LOGDIR/boot-status.txt"
+          adb devices -l | tee "$LOGDIR/adb-devices.txt" || true
+          if [ "$BOOTED" = "1" ]; then
+            echo "Emulator booted after ~$((i * 15)) seconds"
+          else
+            echo "Emulator did NOT boot within 25 minutes — see emulator.log"
+            tail -100 "$LOGDIR/emulator.log" || true
+          fi
+          echo "BOOT_STATUS=$BOOTED" >> "$GITHUB_ENV"
+
+      - name: Device info
+        if: env.BOOT_STATUS == '1'
+        run: |
+          {
+            echo "== abilist =="; adb shell getprop ro.product.cpu.abilist
+            echo "== abi =="; adb shell getprop ro.product.cpu.abi
+            echo "== sdk =="; adb shell getprop ro.build.version.sdk
+            echo "== release =="; adb shell getprop ro.build.version.release
+            echo "== native bridge =="; adb shell getprop ro.dalvik.vm.native.bridge
+            echo "== model =="; adb shell getprop ro.product.model
+            echo "== free mem =="; adb shell cat /proc/meminfo | head -3
+          } | tee "$LOGDIR/device-info.txt"
+
+      - name: Download + verify Delta APK
+        if: env.BOOT_STATUS == '1'
+        run: |
+          curl -fsSL -L -o Delta-2.747.1486.apk "$DELTA_URL"
+          ACTUAL_SIZE=$(stat -c%s Delta-2.747.1486.apk)
+          ACTUAL_SHA=$(sha256sum Delta-2.747.1486.apk | cut -d' ' -f1)
+          echo "size=$ACTUAL_SIZE sha256=$ACTUAL_SHA" | tee "$LOGDIR/apk-verify.txt"
+          [ "$ACTUAL_SIZE" = "$DELTA_SIZE" ] || { echo "SIZE MISMATCH: got $ACTUAL_SIZE want $DELTA_SIZE"; exit 1; }
+          [ "$ACTUAL_SHA" = "$DELTA_SHA256" ] || { echo "SHA256 MISMATCH: got $ACTUAL_SHA"; exit 1; }
+          echo "APK verified OK"
+
+      - name: Install Delta
+        if: env.BOOT_STATUS == '1'
+        run: |
+          set +e
+          adb install -r Delta-2.747.1486.apk > "$LOGDIR/install.log" 2>&1
+          echo $? > "$LOGDIR/install-exit-code.txt"
+          cat "$LOGDIR/install.log"
+          if [ "$(cat "$LOGDIR/install-exit-code.txt")" = "0" ]; then
+            echo "INSTALL_STATUS=SUCCESS" >> "$GITHUB_ENV"
+            adb shell pm list packages | grep -i roblox | tee "$LOGDIR/pm-roblox.txt" || true
+          else
+            echo "INSTALL_STATUS=FAILED" >> "$GITHUB_ENV"
+          fi
+          echo "install exit: $(cat "$LOGDIR/install-exit-code.txt")"
+
+      - name: Launch Delta + screenshot + logcat
+        if: env.BOOT_STATUS == '1' && env.INSTALL_STATUS == 'SUCCESS'
+        run: |
+          set +e
+          adb shell monkey -p com.roblox.client -c android.intent.category.LAUNCHER 1 > "$LOGDIR/monkey.log" 2>&1 || true
+          sleep 45
+          adb shell dumpsys activity activities 2>/dev/null | grep -i -A3 "ResumedActivity\|mFocusedApp" | head -20 | tee "$LOGDIR/focused-app.txt" || true
+          adb exec-out screencap -p > "$LOGDIR/screenshot.png" 2>/dev/null || echo "screencap failed"
+          adb logcat -d -t 3000 > "$LOGDIR/logcat.txt" 2>&1 || adb logcat -d > "$LOGDIR/logcat.txt" 2>&1 || true
+          ls -la "$LOGDIR/"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Delta ARM64 test"
+            echo ""
+            echo "- Runner: ubuntu-24.04-arm (\`$(uname -m)\`)"
+            echo "- Image: ${DELTA_IMAGE:-unknown}"
+            echo "- Boot: ${BOOT_STATUS:-unknown}"
+            echo "- Install: ${INSTALL_STATUS:-not attempted}"
+            echo "- APK: Delta 2.747.1486, size + SHA256 verified in step 'Download + verify Delta APK'"
+            echo ""
+            echo "Logs & screenshot: see job artifacts (delta-arm-test-logs)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: delta-arm-test-logs
+          path: delta-test-logs/
+          if-no-files-found: warn
+          retention-days: 7
